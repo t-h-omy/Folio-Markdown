@@ -1118,6 +1118,7 @@ let _draftTimer, _autosaveTimer;
 let draftDbPromise=null;
 let currentDocId=createDocId();
 let lockedDocId=null, releaseDocLock=null;
+let draftRestoreVersion=0;
 
 function createDocId(reuse=true){
   if(reuse){
@@ -1260,11 +1261,12 @@ async function pruneDrafts(){
     await draftStoreRequest('readwrite','delete',record.docId);
 }
 async function restoreDraft(){
+  const restoreVersion=draftRestoreVersion;
   try{
     if(launchLoadStarted)return;
     await migrateLegacyDraft();
     await pruneDrafts();
-    if(launchLoadStarted||editor.value||isDirty)return;
+    if(restoreVersion!==draftRestoreVersion||launchLoadStarted||editor.value||isDirty)return;
     let record=await draftStoreRequest('readonly','get',currentDocId);
     if(!record){
       const records=await draftStoreRequest('readonly','getAll');
@@ -1279,10 +1281,10 @@ async function restoreDraft(){
         }
       }catch(e){console.warn('Document lock query failed:',e);}
       record=dirty.find(item=>!held.has('folio-doc-'+item.docId))||null;
-      if(!record||launchLoadStarted||editor.value||isDirty)return;
+      if(!record||restoreVersion!==draftRestoreVersion||launchLoadStarted||editor.value||isDirty)return;
       setDocId(record.docId);
     }
-    if(launchLoadStarted||editor.value||isDirty||!record||typeof record.content!=='string')return;
+    if(restoreVersion!==draftRestoreVersion||launchLoadStarted||editor.value||isDirty||!record||typeof record.content!=='string')return;
     holdDocLock(currentDocId);
     allowLaunchOverrideOnce=!record.dirty;
     editor.value=record.content;
@@ -1848,13 +1850,19 @@ function fallbackSave(){
 function newFile(){
   closeSheet();
   confirmDiscard(()=>{
-    clearDraft();
+    draftRestoreVersion++;
+    clearTimeout(_draftTimer);
+    clearTimeout(_autosaveTimer);
+    if(editor.value||fileHandle||isDirty)clearDraft();
     editor.value=''; fileHandle=null;
     lastKnownModified=null;
+    allowLaunchOverrideOnce=false;
+    autosavePaused=false;
+    hideAutosaveResumeBar(); closeAutosaveConflict();
     setDocId();
     setFilename('untitled'); setDirty(false);
     renderPreview(); updateStats();
-    emptyState.classList.remove('hidden');
+    showContent(); editor.focus();
     if(statSaved)statSaved.textContent='—';
     saveDraft(); updateAutosaveControls(); setView('editor');
   });
@@ -2092,7 +2100,7 @@ document.getElementById('nav-new').addEventListener('click',newFile);
 document.getElementById('nav-save').addEventListener('click',saveFile);
 document.getElementById('nav-stats').addEventListener('click',openSheet);
 document.getElementById('es-open').addEventListener('click',openFile);
-document.getElementById('es-new').addEventListener('click',()=>{showContent();editor.focus();});
+document.getElementById('es-new').addEventListener('click',newFile);
 document.getElementById('sheet-open').addEventListener('click',openFile);
 document.getElementById('sheet-new').addEventListener('click',newFile);
 document.getElementById('sheet-save').addEventListener('click',saveFile);
