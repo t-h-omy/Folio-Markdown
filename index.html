@@ -945,7 +945,7 @@ body.view-preview  #preview-pane { transform: translateX(0);       opacity: 1; p
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-Rp3zDb+pEKMdYa2E5V6xwTVmV2gmnAsQfPWJF9tRl68m9p/WNPtNBGw2jS6jTAph" crossorigin="anonymous"></script>
 <script>
-const APP_VERSION = 'v1.5.0';
+const APP_VERSION = 'v1.5.1';
 const AUTOSAVE_IDLE_MS = 2000;
 const AUTOSAVE_REASON_TOAST_MS = 4000;
 const DRAFT_IDLE_MS = 500;
@@ -1116,6 +1116,7 @@ let launchFlowActive=false;
 const DRAFT_KEY='folio_draft';
 let _draftTimer, _autosaveTimer;
 let draftDbPromise=null;
+let draftRestoreGeneration=0, draftRestoresInProgress=0;
 let currentDocId=createDocId();
 let lockedDocId=null, releaseDocLock=null;
 
@@ -1260,15 +1261,19 @@ async function pruneDrafts(){
     await draftStoreRequest('readwrite','delete',record.docId);
 }
 async function restoreDraft(){
+  const generation=draftRestoreGeneration;
+  draftRestoresInProgress++;
   try{
     if(launchLoadStarted)return;
     await migrateLegacyDraft();
+    if(generation!==draftRestoreGeneration)return;
     await pruneDrafts();
-    if(launchLoadStarted||editor.value||isDirty)return;
+    if(generation!==draftRestoreGeneration||launchLoadStarted||editor.value||isDirty)return;
     let record=await draftStoreRequest('readonly','get',currentDocId);
+    if(generation!==draftRestoreGeneration)return;
     if(!record){
       const records=await draftStoreRequest('readonly','getAll');
-      if(!Array.isArray(records))return;
+      if(generation!==draftRestoreGeneration||!Array.isArray(records))return;
       const dirty=records.filter(item=>item&&item.dirty&&typeof item.content==='string')
         .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
       let held=new Set();
@@ -1279,10 +1284,10 @@ async function restoreDraft(){
         }
       }catch(e){console.warn('Document lock query failed:',e);}
       record=dirty.find(item=>!held.has('folio-doc-'+item.docId))||null;
-      if(!record||launchLoadStarted||editor.value||isDirty)return;
+      if(generation!==draftRestoreGeneration||!record||launchLoadStarted||editor.value||isDirty)return;
       setDocId(record.docId);
     }
-    if(launchLoadStarted||editor.value||isDirty||!record||typeof record.content!=='string')return;
+    if(generation!==draftRestoreGeneration||launchLoadStarted||editor.value||isDirty||!record||typeof record.content!=='string')return;
     holdDocLock(currentDocId);
     allowLaunchOverrideOnce=!record.dirty;
     editor.value=record.content;
@@ -1295,6 +1300,7 @@ async function restoreDraft(){
     updateAutosaveControls();
     if(autosaveEnabled&&fileHandle)checkRestoredHandlePermission();
   }catch(e){console.warn('Draft restore failed:',e);}
+  finally{draftRestoresInProgress--;}
 }
 async function readTextFile(file){
   let buffer;
@@ -1848,15 +1854,22 @@ function fallbackSave(){
 function newFile(){
   closeSheet();
   confirmDiscard(()=>{
-    clearDraft();
+    const pendingStartupDraft=draftRestoresInProgress&&!editor.value&&!isDirty&&!fileHandle&&fnameText.textContent==='untitled';
+    draftRestoreGeneration++;
+    clearTimeout(_draftTimer);
+    clearTimeout(_autosaveTimer);
+    if(!pendingStartupDraft)clearDraft();
     editor.value=''; fileHandle=null;
     lastKnownModified=null;
+    autosavePaused=false;
+    hideAutosaveResumeBar();
     setDocId();
     setFilename('untitled'); setDirty(false);
     renderPreview(); updateStats();
-    emptyState.classList.remove('hidden');
+    showContent();
     if(statSaved)statSaved.textContent='—';
     saveDraft(); updateAutosaveControls(); setView('editor');
+    editor.focus();
   });
 }
 
@@ -2092,7 +2105,7 @@ document.getElementById('nav-new').addEventListener('click',newFile);
 document.getElementById('nav-save').addEventListener('click',saveFile);
 document.getElementById('nav-stats').addEventListener('click',openSheet);
 document.getElementById('es-open').addEventListener('click',openFile);
-document.getElementById('es-new').addEventListener('click',()=>{showContent();editor.focus();});
+document.getElementById('es-new').addEventListener('click',newFile);
 document.getElementById('sheet-open').addEventListener('click',openFile);
 document.getElementById('sheet-new').addEventListener('click',newFile);
 document.getElementById('sheet-save').addEventListener('click',saveFile);
