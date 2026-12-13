@@ -1139,7 +1139,7 @@ const DRAFT_KEY='folio_draft';
 let _draftTimer, _autosaveTimer;
 let draftDbPromise=null;
 let draftWriteQueue=Promise.resolve();
-let draftRestoreGeneration=0, draftRestoresInProgress=0;
+let draftRestoreGeneration=0;
 let sessionDocId=null, documentActive=false, restoringDocument=false;
 try{sessionDocId=sessionStorage.getItem(DOC_ID_KEY);}
 catch(e){console.warn('Document ID read failed:',e);}
@@ -1214,14 +1214,6 @@ async function draftStoreRequest(mode,method,value){
     return null;
   }
 }
-async function putDraftRecord(record){
-  if(await draftStoreRequest('readwrite','put',record)!==null)return true;
-  if(record.handle){
-    const withoutHandle={...record,handle:null};
-    return await draftStoreRequest('readwrite','put',withoutHandle)!==null;
-  }
-  return false;
-}
 async function putActiveDraft(record){
   const write=async value=>{
     try{
@@ -1290,17 +1282,24 @@ async function migrateLegacyDraft(){
   try{
     const draft=JSON.parse(raw);
     if(draft&&typeof draft.content==='string'){
-      const active=await draftStoreRequest('readonly','get',LAST_DOC_RECORD);
-      const existing=await draftStoreRequest('readonly','get',docId);
-      if(existing||active||generation!==draftRestoreGeneration)return;
-      const saved=await putActiveDraft({
-        docId,
-        content:draft.content,
-        filename:draft.filename||'untitled',
-        dirty:!!draft.dirty,
-        updatedAt:Date.now(),
-        handle:null,
-        lastModified:null
+      const db=await openDraftDB();
+      if(generation!==draftRestoreGeneration)return;
+      const saved=await new Promise((resolve,reject)=>{
+        const transaction=db.transaction(DRAFT_STORE_NAME,'readwrite');
+        const store=transaction.objectStore(DRAFT_STORE_NAME);
+        const active=store.get(LAST_DOC_RECORD);
+        const existing=store.get(docId);
+        let migrated=false;
+        existing.onsuccess=()=>{
+          if(active.result||existing.result)return;
+          store.put({docId,content:draft.content,filename:draft.filename||'untitled',
+            dirty:!!draft.dirty,updatedAt:Date.now(),handle:null,lastModified:null});
+          store.put({docId:LAST_DOC_RECORD,activeDocId:docId});
+          migrated=true;
+        };
+        transaction.oncomplete=()=>resolve(migrated);
+        transaction.onerror=()=>reject(transaction.error);
+        transaction.onabort=()=>reject(transaction.error);
       });
       if(!saved)removeLegacy=false;
     }
@@ -1310,13 +1309,13 @@ async function migrateLegacyDraft(){
     catch(e){console.warn('Legacy draft removal failed:',e);}
   }
 }
-async function pruneDrafts(){
+async function pruneDrafts(exemptDocId){
   const records=await draftStoreRequest('readonly','getAll');
   if(!Array.isArray(records))return;
   const now=Date.now();
   const maxAge=DRAFT_MAX_AGE_DAYS*DAY_MS;
   const active=records.find(record=>record.docId===LAST_DOC_RECORD);
-  const ordered=records.filter(record=>record.docId!==LAST_DOC_RECORD&&record.docId!==(active&&active.activeDocId))
+  const ordered=records.filter(record=>record.docId!==LAST_DOC_RECORD&&record.docId!==(active&&active.activeDocId)&&record.docId!==sessionDocId&&record.docId!==exemptDocId)
     .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
   for(const record of ordered){
     if(!record.dirty&&now-(record.updatedAt||0)>maxAge)
@@ -1383,23 +1382,27 @@ async function applyRecoveredDraft(record,generation){
 }
 async function restoreDraft(){
   const generation=draftRestoreGeneration;
-  draftRestoresInProgress++;
   try{
     if(launchLoadStarted)return;
     await migrateLegacyDraft();
     if(generation!==draftRestoreGeneration)return;
-    await pruneDrafts();
     if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive||editor.value||isDirty)return;
     let record=sessionDocId?await draftStoreRequest('readonly','get',sessionDocId):null;
     if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive)return;
     if(record&&typeof record.content==='string'){
-      await applyRecoveredDraft(record,generation);
-      return;
+      if(await applyRecoveredDraft(record,generation)){pruneDrafts(record.docId);return;}
+    }else{
+      const active=await draftStoreRequest('readonly','get',LAST_DOC_RECORD);
+      if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive)return;
+      if(active&&active.activeDocId)record=await draftStoreRequest('readonly','get',active.activeDocId);
+      else {
+        const records=await draftStoreRequest('readonly','getAll');
+        record=Array.isArray(records)?records.filter(item=>item&&item.docId!==LAST_DOC_RECORD&&typeof item.content==='string')
+          .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0))[0]:null;
+      }
     }
-    const active=await draftStoreRequest('readonly','get',LAST_DOC_RECORD);
-    if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive||!active||!active.activeDocId)return;
-    record=await draftStoreRequest('readonly','get',active.activeDocId);
     if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive||!record||typeof record.content!=='string')return;
+    pruneDrafts(record.docId);
     document.getElementById('recovery-filename').textContent=record.filename||'untitled';
     document.getElementById('recovery-card').hidden=false;
     document.getElementById('recovery-resume').onclick=async()=>{
@@ -1407,7 +1410,6 @@ async function restoreDraft(){
         showToast('Document is open in another tab','error');
     };
   }catch(e){console.warn('Draft restore failed:',e);}
-  finally{draftRestoresInProgress--;}
 }
 async function readTextFile(file){
   let buffer;
