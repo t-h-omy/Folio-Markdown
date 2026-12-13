@@ -594,6 +594,21 @@ body.view-preview  #preview-pane { transform: translateX(0);       opacity: 1; p
 }
 .es-action-btn:active { border-color: var(--accent); color: var(--accent); background: var(--surface2); }
 .es-action-btn svg { color: var(--accent); flex-shrink: 0; }
+.recovery-card {
+  position: relative; width: 100%; max-width: 260px; box-sizing: border-box;
+  padding: 14px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); text-align: left;
+  font-family: var(--mono); font-size: 12px;
+}
+.recovery-card[hidden] { display: none; }
+.recovery-card p { margin: 0 24px 8px 0; }
+.recovery-filename { color: var(--muted); overflow-wrap: anywhere; }
+.recovery-resume, .recovery-dismiss {
+  border: 0; background: transparent; color: var(--accent);
+  font: inherit; cursor: pointer;
+}
+.recovery-resume { padding: 4px 0; }
+.recovery-dismiss { position: absolute; top: 8px; right: 10px; font-size: 20px; color: var(--muted); }
 
 /* TOAST */
 #toast {
@@ -816,6 +831,12 @@ body.view-preview  #preview-pane { transform: translateX(0);       opacity: 1; p
           New file
         </button>
       </div>
+      <div id="recovery-card" class="recovery-card" hidden>
+        <button id="recovery-dismiss" class="recovery-dismiss" aria-label="Dismiss recovery offer">×</button>
+        <p>Continue where you left off?</p>
+        <p id="recovery-filename" class="recovery-filename"></p>
+        <button id="recovery-resume" class="recovery-resume">Resume</button>
+      </div>
     </div>
 
     <textarea id="editor" placeholder="Start writing in Markdown…" spellcheck="true" autocorrect="on" autocapitalize="sentences"></textarea>
@@ -957,6 +978,7 @@ const DRAFT_DB_NAME = 'folio';
 const DRAFT_STORE_NAME = 'drafts';
 const AUTOSAVE_PREF_KEY = 'folio_autosave_enabled';
 const DOC_ID_KEY = 'folio_doc_id';
+const LAST_DOC_RECORD = '__folio_last_active__';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function parseMarkdown(src) {
@@ -1116,7 +1138,11 @@ let launchFlowActive=false;
 const DRAFT_KEY='folio_draft';
 let _draftTimer, _autosaveTimer;
 let draftDbPromise=null;
-let draftRestoreGeneration=0, draftRestoresInProgress=0;
+let draftWriteQueue=Promise.resolve();
+let draftRestoreGeneration=0;
+let sessionDocId=null, documentActive=false, restoringDocument=false;
+try{sessionDocId=sessionStorage.getItem(DOC_ID_KEY);}
+catch(e){console.warn('Document ID read failed:',e);}
 let currentDocId=createDocId();
 let lockedDocId=null, releaseDocLock=null;
 
@@ -1188,15 +1214,26 @@ async function draftStoreRequest(mode,method,value){
     return null;
   }
 }
-async function putDraftRecord(record){
-  if(await draftStoreRequest('readwrite','put',record)!==null)return true;
-  if(record.handle){
-    const withoutHandle={...record,handle:null};
-    return await draftStoreRequest('readwrite','put',withoutHandle)!==null;
-  }
-  return false;
+async function putActiveDraft(record){
+  const write=async value=>{
+    try{
+      const db=await openDraftDB();
+      return await new Promise((resolve,reject)=>{
+        const transaction=db.transaction(DRAFT_STORE_NAME,'readwrite');
+        const store=transaction.objectStore(DRAFT_STORE_NAME);
+        store.put(value);
+        store.put({docId:LAST_DOC_RECORD,activeDocId:value.docId});
+        transaction.oncomplete=()=>resolve(true);
+        transaction.onerror=()=>reject(transaction.error);
+        transaction.onabort=()=>reject(transaction.error);
+      });
+    }catch(e){console.warn('Draft storage failed:',e);return false;}
+  };
+  if(await write(record))return true;
+  return record.handle?write({...record,handle:null}):false;
 }
 async function saveDraft(dirtyOverride){
+  if(!documentActive||restoringDocument)return false;
   const record={
     docId:currentDocId,
     content:editor.value,
@@ -1204,23 +1241,39 @@ async function saveDraft(dirtyOverride){
     dirty:typeof dirtyOverride==='boolean'?dirtyOverride:isDirty,
     updatedAt:Date.now(),
     handle:fileHandle||null,
-    lastModified:lastKnownModified
+    lastModified:lastKnownModified,
+    selectionStart:editor.selectionStart,
+    selectionEnd:editor.selectionEnd,
+    selectionDirection:editor.selectionDirection,
+    editorScrollTop:editor.scrollTop,
+    editorScrollLeft:editor.scrollLeft,
+    previewScrollTop:previewPane.scrollTop,
+    contentsScrollTop:document.getElementById('toc-content').scrollTop,
+    view:currentView
   };
-  return putDraftRecord(record);
+  const write=draftWriteQueue.then(()=>putActiveDraft(record));
+  draftWriteQueue=write.catch(()=>false);
+  return write;
 }
 async function clearDraft(){
   await saveDraft(false);
   updateAutosaveStatus();
 }
 function scheduleSaveDraft(){
-  clearTimeout(_draftTimer);
-  _draftTimer=setTimeout(()=>{saveDraft();},DRAFT_IDLE_MS);
+  scheduleDraftCheckpoint();
   if(autosaveEnabled&&isAutosaveSupported()&&fileHandle&&!autosavePaused){
     clearTimeout(_autosaveTimer);
     _autosaveTimer=setTimeout(()=>autosaveToFile(),AUTOSAVE_IDLE_MS);
   }
 }
+function scheduleDraftCheckpoint(){
+  if(!documentActive||restoringDocument)return;
+  clearTimeout(_draftTimer);
+  _draftTimer=setTimeout(()=>{saveDraft();},DRAFT_IDLE_MS);
+}
 async function migrateLegacyDraft(){
+  const docId=currentDocId;
+  const generation=draftRestoreGeneration;
   let raw=null;
   try{raw=localStorage.getItem(DRAFT_KEY);}
   catch(e){console.warn('Legacy draft read failed:',e);}
@@ -1229,14 +1282,24 @@ async function migrateLegacyDraft(){
   try{
     const draft=JSON.parse(raw);
     if(draft&&typeof draft.content==='string'){
-      const saved=await putDraftRecord({
-        docId:currentDocId,
-        content:draft.content,
-        filename:draft.filename||'untitled',
-        dirty:!!draft.dirty,
-        updatedAt:Date.now(),
-        handle:null,
-        lastModified:null
+      const db=await openDraftDB();
+      if(generation!==draftRestoreGeneration)return;
+      const saved=await new Promise((resolve,reject)=>{
+        const transaction=db.transaction(DRAFT_STORE_NAME,'readwrite');
+        const store=transaction.objectStore(DRAFT_STORE_NAME);
+        const active=store.get(LAST_DOC_RECORD);
+        const existing=store.get(docId);
+        let migrated=false;
+        existing.onsuccess=()=>{
+          if(active.result||existing.result)return;
+          store.put({docId,content:draft.content,filename:draft.filename||'untitled',
+            dirty:!!draft.dirty,updatedAt:Date.now(),handle:null,lastModified:null});
+          store.put({docId:LAST_DOC_RECORD,activeDocId:docId});
+          migrated=true;
+        };
+        transaction.oncomplete=()=>resolve(migrated);
+        transaction.onerror=()=>reject(transaction.error);
+        transaction.onabort=()=>reject(transaction.error);
       });
       if(!saved)removeLegacy=false;
     }
@@ -1246,12 +1309,14 @@ async function migrateLegacyDraft(){
     catch(e){console.warn('Legacy draft removal failed:',e);}
   }
 }
-async function pruneDrafts(){
+async function pruneDrafts(exemptDocId){
   const records=await draftStoreRequest('readonly','getAll');
   if(!Array.isArray(records))return;
   const now=Date.now();
   const maxAge=DRAFT_MAX_AGE_DAYS*DAY_MS;
-  const ordered=records.sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
+  const active=records.find(record=>record.docId===LAST_DOC_RECORD);
+  const ordered=records.filter(record=>record.docId!==LAST_DOC_RECORD&&record.docId!==(active&&active.activeDocId)&&record.docId!==sessionDocId&&record.docId!==exemptDocId)
+    .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
   for(const record of ordered){
     if(!record.dirty&&now-(record.updatedAt||0)>maxAge)
       await draftStoreRequest('readwrite','delete',record.docId);
@@ -1260,47 +1325,91 @@ async function pruneDrafts(){
   for(const record of remaining.slice(DRAFT_MAX_RECORDS))
     await draftStoreRequest('readwrite','delete',record.docId);
 }
+function cancelRecovery(){
+  draftRestoreGeneration++;
+  document.getElementById('recovery-card').hidden=true;
+}
+async function acquireRecoveryLock(docId){
+  if(!navigator.locks||typeof navigator.locks.request!=='function')return ()=>{};
+  return new Promise(resolve=>{
+    try{
+      navigator.locks.request('folio-doc-'+docId,{ifAvailable:true},lock=>{
+        if(!lock){resolve(null);return;}
+        return new Promise(release=>resolve(release));
+      }).catch(e=>{console.warn('Document lock failed:',e);resolve(null);});
+    }catch(e){console.warn('Document lock failed:',e);resolve(null);}
+  });
+}
+async function applyRecoveredDraft(record,generation){
+  const release=await acquireRecoveryLock(record.docId);
+  if(!release)return false;
+  if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive||editor.value||isDirty){
+    release(); return false;
+  }
+  if(releaseDocLock)releaseDocLock();
+  currentDocId=record.docId;
+  try{sessionStorage.setItem(DOC_ID_KEY,currentDocId);}
+  catch(e){console.warn('Document ID save failed:',e);}
+  releaseDocLock=release;
+  lockedDocId=record.docId;
+  documentActive=true;
+  restoringDocument=true;
+  allowLaunchOverrideOnce=!record.dirty;
+  editor.value=record.content;
+  setFilename(record.filename||'untitled');
+  fileHandle=record.handle||null;
+  lastKnownModified=record.lastModified??null;
+  setDirty(!!record.dirty);
+  renderPreview(); updateStats(); showContent();
+  editor.setSelectionRange(record.selectionStart??0,record.selectionEnd??record.selectionStart??0,record.selectionDirection||'none');
+  setView(['editor','preview','split','contents'].includes(record.view)?record.view:'editor');
+  document.getElementById('recovery-card').hidden=true;
+  requestAnimationFrame(()=>{
+    if(currentDocId===record.docId&&documentActive){
+      editor.scrollTop=record.editorScrollTop||0;
+      editor.scrollLeft=record.editorScrollLeft||0;
+      previewPane.scrollTop=record.previewScrollTop||0;
+      document.getElementById('toc-content').scrollTop=record.contentsScrollTop||0;
+      restoringDocument=false;
+      updateCursor();
+      saveDraft();
+    }
+  });
+  showToast('Draft restored','success');
+  updateAutosaveControls();
+  if(autosaveEnabled&&fileHandle)checkRestoredHandlePermission();
+  return true;
+}
 async function restoreDraft(){
   const generation=draftRestoreGeneration;
-  draftRestoresInProgress++;
   try{
     if(launchLoadStarted)return;
     await migrateLegacyDraft();
     if(generation!==draftRestoreGeneration)return;
-    await pruneDrafts();
-    if(generation!==draftRestoreGeneration||launchLoadStarted||editor.value||isDirty)return;
-    let record=await draftStoreRequest('readonly','get',currentDocId);
-    if(generation!==draftRestoreGeneration)return;
-    if(!record){
-      const records=await draftStoreRequest('readonly','getAll');
-      if(generation!==draftRestoreGeneration||!Array.isArray(records))return;
-      const dirty=records.filter(item=>item&&item.dirty&&typeof item.content==='string')
-        .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
-      let held=new Set();
-      try{
-        if(navigator.locks&&typeof navigator.locks.query==='function'){
-          const locks=await navigator.locks.query();
-          [...(locks.held||[]),...(locks.pending||[])].forEach(lock=>held.add(lock.name));
-        }
-      }catch(e){console.warn('Document lock query failed:',e);}
-      record=dirty.find(item=>!held.has('folio-doc-'+item.docId))||null;
-      if(generation!==draftRestoreGeneration||!record||launchLoadStarted||editor.value||isDirty)return;
-      setDocId(record.docId);
+    if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive||editor.value||isDirty)return;
+    let record=sessionDocId?await draftStoreRequest('readonly','get',sessionDocId):null;
+    if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive)return;
+    if(record&&typeof record.content==='string'){
+      if(await applyRecoveredDraft(record,generation)){pruneDrafts(record.docId);return;}
+    }else{
+      const active=await draftStoreRequest('readonly','get',LAST_DOC_RECORD);
+      if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive)return;
+      if(active&&active.activeDocId)record=await draftStoreRequest('readonly','get',active.activeDocId);
+      else {
+        const records=await draftStoreRequest('readonly','getAll');
+        record=Array.isArray(records)?records.filter(item=>item&&item.docId!==LAST_DOC_RECORD&&typeof item.content==='string')
+          .sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0))[0]:null;
+      }
     }
-    if(generation!==draftRestoreGeneration||launchLoadStarted||editor.value||isDirty||!record||typeof record.content!=='string')return;
-    holdDocLock(currentDocId);
-    allowLaunchOverrideOnce=!record.dirty;
-    editor.value=record.content;
-    setFilename(record.filename||'untitled');
-    fileHandle=record.handle||null;
-    lastKnownModified=record.lastModified??null;
-    setDirty(!!record.dirty);
-    renderPreview(); updateStats(); showContent();
-    showToast('Draft restored','success');
-    updateAutosaveControls();
-    if(autosaveEnabled&&fileHandle)checkRestoredHandlePermission();
+    if(generation!==draftRestoreGeneration||launchLoadStarted||documentActive||!record||typeof record.content!=='string')return;
+    pruneDrafts(record.docId);
+    document.getElementById('recovery-filename').textContent=record.filename||'untitled';
+    document.getElementById('recovery-card').hidden=false;
+    document.getElementById('recovery-resume').onclick=async()=>{
+      if(!await applyRecoveredDraft(record,generation)&&generation===draftRestoreGeneration)
+        showToast('Document is open in another tab','error');
+    };
   }catch(e){console.warn('Draft restore failed:',e);}
-  finally{draftRestoresInProgress--;}
 }
 async function readTextFile(file){
   let buffer;
@@ -1331,10 +1440,12 @@ async function loadFileIntoEditor(file,{handle=null,toastMessage='Opened'}={}){
   const nextName=normalizeDisplayName(rawName);
   try{
     await clearDraft();
+    restoringDocument=false;
     editor.value=content;
     setFilename(nextName);
     fileHandle=handle;
     setDocId();
+    documentActive=true;
     lastKnownModified=file&&typeof file.lastModified==='number'?file.lastModified:null;
     allowLaunchOverrideOnce=false;
     setDirty(false); renderPreview(); updateStats(); showContent();
@@ -1364,6 +1475,7 @@ function registerLaunchFileHandler(){
     }
     launchFlowActive=true;
     launchLoadStarted=true;
+    cancelRecovery();
     const preLaunchState={
       content:editor.value,
       filename:fnameText.textContent||'untitled',
@@ -1777,10 +1889,12 @@ function setView(v){
   if(v!=='editor') renderPreview();
   if(v==='split') requestAnimationFrame(_syncPreviewFromEditor);
   if(anchorLine!==null) requestAnimationFrame(()=>_scrollToSourceLine(v,anchorLine));
+  scheduleDraftCheckpoint();
 }
 
 function openFile(){
   closeSheet();
+  cancelRecovery();
   confirmDiscard(()=>_doOpenFile());
 }
 async function _doOpenFile(){
@@ -1853,17 +1967,18 @@ function fallbackSave(){
 
 function newFile(){
   closeSheet();
+  cancelRecovery();
   confirmDiscard(()=>{
-    const pendingStartupDraft=draftRestoresInProgress&&!editor.value&&!isDirty&&!fileHandle&&fnameText.textContent==='untitled';
-    draftRestoreGeneration++;
     clearTimeout(_draftTimer);
     clearTimeout(_autosaveTimer);
-    if(!pendingStartupDraft)clearDraft();
+    clearDraft();
+    restoringDocument=false;
     editor.value=''; fileHandle=null;
     lastKnownModified=null;
     autosavePaused=false;
     hideAutosaveResumeBar();
     setDocId();
+    documentActive=true;
     setFilename('untitled'); setDirty(false);
     renderPreview(); updateStats();
     showContent();
@@ -2001,6 +2116,7 @@ editor.addEventListener('input',()=>{
   const rn=renumberOrderedLists(editor.value,editor.selectionStart);
   if(rn){editor.value=rn.val;editor.selectionStart=editor.selectionEnd=rn.cursorPos;}
   allowLaunchOverrideOnce=false;
+  documentActive=true;
   showContent(); setDirty(true); renderPreview(); updateStats(); scheduleSaveDraft();
 });
 editor.addEventListener('beforeinput',e=>{
@@ -2020,8 +2136,9 @@ editor.addEventListener('beforeinput',e=>{
     }
   }
 });
-editor.addEventListener('keyup',updateCursor);
-editor.addEventListener('click',updateCursor);
+editor.addEventListener('keyup',()=>{updateCursor();scheduleDraftCheckpoint();});
+editor.addEventListener('click',()=>{updateCursor();scheduleDraftCheckpoint();});
+editor.addEventListener('select',scheduleDraftCheckpoint);
 editor.addEventListener('focus',showContent);
 
 editor.addEventListener('keydown',e=>{
@@ -2106,6 +2223,7 @@ document.getElementById('nav-save').addEventListener('click',saveFile);
 document.getElementById('nav-stats').addEventListener('click',openSheet);
 document.getElementById('es-open').addEventListener('click',openFile);
 document.getElementById('es-new').addEventListener('click',newFile);
+document.getElementById('recovery-dismiss').addEventListener('click',cancelRecovery);
 document.getElementById('sheet-open').addEventListener('click',openFile);
 document.getElementById('sheet-new').addEventListener('click',newFile);
 document.getElementById('sheet-save').addEventListener('click',saveFile);
@@ -2219,6 +2337,7 @@ function _scrollToSourceLine(targetView,line){
 }
 
 editor.addEventListener('scroll',()=>{
+  scheduleDraftCheckpoint();
   if(currentView!=='split'||_scrollSyncing) return;
   _scrollSyncing=true;
   _syncPreviewFromEditor();
@@ -2227,18 +2346,21 @@ editor.addEventListener('scroll',()=>{
 },{passive:true});
 
 previewPane.addEventListener('scroll',()=>{
+  scheduleDraftCheckpoint();
   if(currentView!=='split'||_scrollSyncing) return;
   _scrollSyncing=true;
   _syncEditorFromPreview();
   clearTimeout(_scrollSyncTimer);
   _scrollSyncTimer=setTimeout(()=>{_scrollSyncing=false;},50);
 },{passive:true});
+document.getElementById('toc-content').addEventListener('scroll',scheduleDraftCheckpoint,{passive:true});
 
 document.addEventListener('dragover',e=>e.preventDefault());
 document.addEventListener('drop',async e=>{
   e.preventDefault();
   const f=e.dataTransfer.files[0];
   if(!f||!/\.(md|markdown|txt)$/i.test(f.name)){showToast('Drop a .md file','error');return;}
+  cancelRecovery();
   let handlePromise=Promise.resolve(null);
   try{
     const item=e.dataTransfer.items&&e.dataTransfer.items[0];
@@ -2260,7 +2382,6 @@ document.addEventListener('drop',async e=>{
 
 function initializeApp(){
   updateStats();
-  holdDocLock(currentDocId);
   updateAutosaveControls();
   try{
     if(navigator.storage&&typeof navigator.storage.persist==='function')
