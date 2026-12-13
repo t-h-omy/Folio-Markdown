@@ -494,6 +494,9 @@ body.view-preview  #preview-pane { transform: translateX(0);       opacity: 1; p
   padding: 24px 18px calc(24px + var(--safe-bottom));
 }
 .toc-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   font-family: var(--mono);
   font-size: 10px;
   color: var(--muted);
@@ -1819,11 +1822,12 @@ function renderToc(){
     if(m) headings.push({depth:m[1].length,text:m[2],lineIndex:idx});
   });
   const container=document.getElementById('toc-content');
-  if(!headings.length){
-    container.innerHTML='<div class="toc-label">Contents</div><div class="toc-empty">No headings found</div>';
-    return;
-  }
-  let html='<div class="toc-label">Contents</div>';
+  let html=`<div class="toc-label">Contents
+    <button class="toc-copy" title="Copy all content" aria-label="Copy all content" data-copy-all>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+    </button>
+  </div>`;
+  if(!headings.length) html+='<div class="toc-empty">No headings found</div>';
   headings.forEach((h,i)=>{
     const escapedText=h.text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     html+=`<div class="toc-row" data-depth="${h.depth}" data-line="${h.lineIndex}" data-heading-idx="${i}">
@@ -1851,16 +1855,19 @@ function renderToc(){
   });
   container.querySelectorAll('.toc-copy').forEach(btn=>{
     btn.addEventListener('click',()=>{
-      const idx=parseInt(btn.dataset.headingIdx,10);
-      const h=headings[idx];
-      const allLines=editor.value.split('\n');
-      let endLine=allLines.length;
-      for(let i=h.lineIndex+1;i<allLines.length;i++){
-        const m=allLines[i].match(/^(#{1,6})\s/);
-        if(m&&m[1].length<=h.depth){endLine=i;break;}
+      let text=editor.value;
+      if(!btn.hasAttribute('data-copy-all')){
+        const idx=parseInt(btn.dataset.headingIdx,10);
+        const h=headings[idx];
+        const allLines=editor.value.split('\n');
+        let endLine=allLines.length;
+        for(let i=h.lineIndex+1;i<allLines.length;i++){
+          const m=allLines[i].match(/^(#{1,6})\s/);
+          if(m&&m[1].length<=h.depth){endLine=i;break;}
+        }
+        text=allLines.slice(h.lineIndex,endLine).join('\n');
       }
-      const section=allLines.slice(h.lineIndex,endLine).join('\n');
-      navigator.clipboard.writeText(section).then(()=>{
+      navigator.clipboard.writeText(text).then(()=>{
         btn.classList.add('copied');
         setTimeout(()=>btn.classList.remove('copied'),1500);
         showToast('Copied!','success');
